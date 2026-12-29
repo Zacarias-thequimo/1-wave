@@ -45,5 +45,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="v2.0.15-mzfix.2"
+          TAG="v2.0.15-mzfix.3"
           gh release create "$TAG" signed/*.apk --title "1-wave $TAG (signed, Mozambique market fix)" --notes "Signed Android builds from branch fix-unsupported-market. Fixes catalogue HTTP 400 in unsupported YouTube Music markets (e.g. Mozambique, gl=MZ). Phone and TV APKs, signed with a dedicated key generated in CI."
