@@ -244,6 +244,21 @@ object YtMusic {
     }
 
     suspend fun search(text: String, kind: SearchKind): Results {
+        val first = searchOnce(text, kind)
+        if (kind == SearchKind.All || first.entries.isNotEmpty() || first.top != null) return first
+        // Filtered search can come back empty from some networks/markets while
+        // the plain search works: fall back and keep only the asked kind.
+        val plain = searchOnce(text, SearchKind.All)
+        val keep: (Entry) -> Boolean = when (kind) {
+            SearchKind.Songs, SearchKind.Videos -> { e -> e is Song }
+            SearchKind.Albums -> { e -> e is Tile && e.card.kind == Kind.Album }
+            SearchKind.Artists -> { e -> e is Tile && e.card.kind == Kind.Artist }
+            SearchKind.Playlists -> { e -> e is Tile && e.card.kind == Kind.Playlist }
+            SearchKind.All -> { _ -> true }
+        }
+        return Results(plain.top?.takeIf(keep), plain.entries.filter(keep), null)
+    }
+    private suspend fun searchOnce(text: String, kind: SearchKind): Results {
         val d = ask("search") { put("query", text); kind.params?.let { put("params", it) } }
         val box = d.first("sectionListRenderer")
         val card = box.first("musicCardShelfRenderer")
