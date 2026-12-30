@@ -10,12 +10,9 @@ import kotlinx.serialization.json.*
 /** YouTube Music's catalogue, read without an account. */
 object YtMusic {
     @Volatile var language = "en"
-    // YouTube Music rejects unsupported gl values with HTTP 400 (e.g. MZ, where
-    // the service has not launched). Map unsupported countries to a nearby
-    // supported market so the catalogue loads with or without a VPN.
-    private val supported = setOf("IN","US","GB","CA","AU","AE","PK","BD","NP","DE","FR","ES","IT","NL","SE","BR","MX","JP","KR","ID","TR","ZA","NG","EG","SA","SG","PH","PL","PT")
-    private val fallback = mapOf("MZ" to "ZA", "ZW" to "ZA", "ZM" to "ZA", "BW" to "ZA", "NA" to "ZA", "AO" to "PT", "CV" to "PT", "ST" to "PT", "GW" to "PT", "GQ" to "ES", "ET" to "ZA", "TZ" to "ZA", "UG" to "ZA", "RW" to "ZA", "SO" to "ZA", "ER" to "ZA", "DJ" to "ZA", "MG" to "ZA", "MW" to "ZA", "LS" to "ZA", "SZ" to "ZA", "KM" to "ZA", "SC" to "ZA")
-    fun marketOf(code: String): String { val c = code.uppercase(); return if (c in supported) c else fallback[c] ?: "US" }
+    // US market fixed everywhere: unsupported gl values (e.g. MZ) get HTTP 400
+    // and ZA is flagged on the listener's network; US is what plays.
+    fun marketOf(code: String): String = "US"
     @Volatile var region = "US"; set(v) { val m = marketOf(v); if (m != field) visit = null; field = m }
     /** Ties the parts of one page together. It lives until the app closes and is stored nowhere. */
     @Volatile private var visit: String? = null
@@ -51,8 +48,7 @@ object YtMusic {
     private val podcastMarkets = listOf(
         listOf("US" to "United States", "MX" to "Mexico", "BR" to "Brazil"),
         listOf("GB" to "United Kingdom", "DE" to "Germany", "ES" to "Spain"),
-        listOf("IN" to "India", "JP" to "Japan", "AU" to "Australia"),
-        listOf("ZA" to "South Africa", "NG" to "Nigeria", "EG" to "Egypt")
+        listOf("IN" to "India", "JP" to "Japan", "AU" to "Australia")
     )
 
     suspend fun worldPodcasts(params: String? = null): List<Shelf> {
@@ -244,21 +240,6 @@ object YtMusic {
     }
 
     suspend fun search(text: String, kind: SearchKind): Results {
-        val first = searchOnce(text, kind)
-        if (kind == SearchKind.All || first.entries.isNotEmpty() || first.top != null) return first
-        // Filtered search can come back empty from some networks/markets while
-        // the plain search works: fall back and keep only the asked kind.
-        val plain = searchOnce(text, SearchKind.All)
-        val keep: (Entry) -> Boolean = when (kind) {
-            SearchKind.Songs, SearchKind.Videos -> { e -> e is Song }
-            SearchKind.Albums -> { e -> e is Tile && e.card.kind == Kind.Album }
-            SearchKind.Artists -> { e -> e is Tile && e.card.kind == Kind.Artist }
-            SearchKind.Playlists -> { e -> e is Tile && e.card.kind == Kind.Playlist }
-            SearchKind.All -> { _ -> true }
-        }
-        return Results(plain.top?.takeIf(keep), plain.entries.filter(keep), null)
-    }
-    private suspend fun searchOnce(text: String, kind: SearchKind): Results {
         val d = ask("search") { put("query", text); kind.params?.let { put("params", it) } }
         val box = d.first("sectionListRenderer")
         val card = box.first("musicCardShelfRenderer")

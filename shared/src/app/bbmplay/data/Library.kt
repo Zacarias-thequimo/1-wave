@@ -22,7 +22,7 @@ import java.time.*
 @Serializable
 data class Settings(
     val look: Look = Look.System, val accent: Long? = null, val stage: Stage = Stage.Cover, val motion: Boolean = true, val glass: Boolean = true, val touch3d: Boolean = true,
-    val quality: Quality = Quality.Best, val mobile: Quality = Quality.Balanced, val downloads: Quality = Quality.Best, val downloadWifi: Boolean = true,
+    val quality: Quality = Quality.Best, val mobile: Quality = Quality.Balanced, val downloads: Quality = Quality.Best, val downloadWifi: Boolean = false, val downloadAnyNetwork: Boolean = false,
     /** Where songs are kept (empty: the music folder), and how many arrive side by side. */
     val downloadPlace: String = "", val downloadMany: Int = 2,
     val autoplay: Boolean = true, val volume: Float = 1f, val cacheMb: Int = 1024, val hideExplicit: Boolean = false, val region: String? = null, val language: String? = null,

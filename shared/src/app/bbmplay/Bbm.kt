@@ -126,6 +126,8 @@ class Bbm(val platform: Platform) {
 
     init {
         library.data.value.settings.let { YtMusic.region = it.region ?: platform.country; YtMusic.language = it.language ?: platform.language }
+        // One-time: downloads the listener asked for run on mobile data too, not only Wi-Fi.
+        if (!library.data.value.settings.downloadAnyNetwork) library.settings { it.copy(downloadWifi = false, downloadAnyNetwork = true) }
         scope.launch { delay(3000); downloads.resume() }
         scope.launch { delay(650); while (true) { if (library.data.value.settings.updates) updates.look(quiet = true); delay(6 * 3_600_000L) } }
     }
