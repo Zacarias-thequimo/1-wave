@@ -123,31 +123,52 @@ class Streams(private val library: Library, private val cache: SongCache, privat
             .ifEmpty { info.hlsUrl?.takeIf { it.isNotEmpty() }?.let { listOf(Stream(it, "AAC", hls = true)) }.orEmpty() }
     }
 
-    /** Player clients that answer without a bot check on networks YouTube flags. */
+    /**
+     * Player clients that answer without a bot check on networks YouTube flags.
+     * Each client must present itself exactly as the real app does: matching
+     * user-agent, client headers and the browsing session's visitorData. A
+     * generic "Mozilla/5.0" agent on an ANDROID_VR/IOS request passes on a
+     * clean network but trips the robot check on flagged Mozambican/VPN
+     * networks, which is how downloads died with LOGIN_REQUIRED. Embedded
+     * players are the last resort: they are exempt from most proof checks.
+     * A client is only trusted after its best stream answers a range request
+     * with that client's own user-agent; on LOGIN_REQUIRED or a refused URL
+     * the next client is tried, never the player.
+     */
+    private data class PlayerClient(val name: String, val version: String, val agent: String, val extra: String = "", val embedded: Boolean = false)
     private suspend fun innertube(id: String): List<Stream> = withContext(Dispatchers.IO) {
         val clients = listOf(
-            Triple("ANDROID_VR", "1.65.10", """"deviceMake":"Oculus","deviceModel":"Quest 3","androidSdkVersion":32,"osName":"Android","osVersion":"12L","""),
-            Triple("IOS", "20.10.4", """"deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iOS","osVersion":"18.3.2.22D82","""),
-            Triple("ANDROID", "20.10.38", """"androidSdkVersion":35,"osName":"Android","osVersion":"15","""),
+            PlayerClient("IOS", "20.10.4", "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)", """"deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iOS","osVersion":"18.3.2.22D82","""),
+            PlayerClient("ANDROID", "20.10.38", "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip", """"androidSdkVersion":35,"osName":"Android","osVersion":"15","""),
+            PlayerClient("ANDROID_VR", "1.65.10", "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; Quest 3) gzip", """"deviceMake":"Oculus","deviceModel":"Quest 3","androidSdkVersion":32,"osName":"Android","osVersion":"12L","""),
+            PlayerClient("ANDROID_VR", "1.60.19", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; Quest 3) gzip", """"deviceMake":"Oculus","deviceModel":"Quest 3","androidSdkVersion":32,"osName":"Android","osVersion":"12L","""),
+            PlayerClient("TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "Mozilla/5.0 (PlayStation 4 3.11) AppleWebKit/537.73 (KHTML, like Gecko)", embedded = true),
+            PlayerClient("WEB_EMBEDDED_PLAYER", "1.20240723.01.00", Net.BROWSER, embedded = true),
         )
-        for ((name, version, extra) in clients) {
-            val body = """{"context":{"client":{"clientName":"$name","clientVersion":"$version","hl":"en","gl":"${YtMusic.region}",$extra"userAgent":"Mozilla/5.0"}},"videoId":"$id","playbackContext":{"contentPlaybackContext":{"html5Preference":"HTML5_PREF_WANTS"}}}"""
+        for (c in clients) {
+            val visitor = YtMusic.visitor()?.let { """"visitorData":"$it",""" } ?: ""
+            val third = if (c.embedded) ""","thirdParty":{"embedUrl":"https://www.youtube.com/"}""" else ""
+            val body = """{"context":{"client":{"clientName":"${c.name}","clientVersion":"${c.version}","hl":"en","gl":"${YtMusic.region}",${c.extra}$visitor"userAgent":"${c.agent}"}$third},"videoId":"$id","playbackContext":{"contentPlaybackContext":{"html5Preference":"HTML5_PREF_WANTS"}}}"""
             val req = okhttp3.Request.Builder().url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                 .post(body.toRequestBody("application/json".toMediaType()))
-                .header("User-Agent", "Mozilla/5.0").build()
+                .header("User-Agent", c.agent)
+                .header("X-Youtube-Client-Name", c.name)
+                .header("X-Youtube-Client-Version", c.version)
+                .build()
             val out = runCatching {
                 Net.client.newBuilder().callTimeout(12, java.util.concurrent.TimeUnit.SECONDS).build().newCall(req).execute().use { r ->
                     if (!r.isSuccessful) return@use emptyList()
                     val d = json.parseToJsonElement(r.body.string())
+                    YtMusic.rememberVisitor(d.at("responseContext", "visitorData").str)
                     if (d.at("playabilityStatus", "status").str != "OK") return@use emptyList()
                     d.at("streamingData", "adaptiveFormats").list.mapNotNull { f ->
                         val mime = f["mimeType"].str.orEmpty(); val url = f["url"].str
                         if (!mime.startsWith("audio") || url.isNullOrEmpty()) null
-                        else Stream(url, if ("opus" in mime) "Opus" else "AAC", ((f["bitrate"].long ?: f["averageBitrate"].long ?: 0) / 1000).toInt())
+                        else Stream(url, if ("opus" in mime) "Opus" else "AAC", ((f["bitrate"].long ?: f["averageBitrate"].long ?: 0) / 1000).toInt(), headers = mapOf("User-Agent" to c.agent))
                     }
                 }
             }.getOrDefault(emptyList())
-            if (out.isNotEmpty()) return@withContext out
+            if (out.isNotEmpty() && proved(out).isNotEmpty()) return@withContext out
         }
         emptyList()
     }

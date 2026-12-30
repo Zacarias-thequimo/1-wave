@@ -24,6 +24,9 @@ object YtMusic {
     @Volatile private var served: Pair<String, String>? = null
     /** Ties the parts of one page together. It lives until the app closes and is stored nowhere. */
     @Volatile private var visit: String? = null
+    /** The session's visitor token, shared with the stream reader so player requests look like the same visitor that browsed. */
+    fun visitor(): String? = visit
+    fun rememberVisitor(v: String?) { if (!v.isNullOrEmpty() && visit == null) visit = v }
     private const val HOST = "https://music.youtube.com"
     /** The same catalogue under YouTube's main address, for networks that don't reach the first. */
     private const val SPARE = "https://www.youtube.com"
