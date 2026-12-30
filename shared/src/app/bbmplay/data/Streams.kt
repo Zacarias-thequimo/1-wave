@@ -9,6 +9,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
@@ -114,7 +115,7 @@ class Streams(private val library: Library, private val cache: SongCache, privat
         for ((name, version, extra) in clients) {
             val body = """{"context":{"client":{"clientName":"$name","clientVersion":"$version","hl":"en","gl":"US",$extra"userAgent":"Mozilla/5.0"}},"videoId":"$id","playbackContext":{"contentPlaybackContext":{"html5Preference":"HTML5_PREF_WANTS"}}}"""
             val req = okhttp3.Request.Builder().url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-                .post(body.toRequestBody(okhttp3.MediaType.Companion.toMediaType("application/json")))
+                .post(body.toRequestBody("application/json".toMediaType()))
                 .header("User-Agent", "Mozilla/5.0").build()
             val out = runCatching {
                 Net.client.newCall(req).execute().use { r ->
