@@ -12,6 +12,8 @@ import app.bbmplay.audio.*
 import app.bbmplay.data.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 
 /** A fold across the screen ([level]) or from top to bottom, from [from] to [to]. */
@@ -21,7 +23,10 @@ enum class Form { Phone, Desk, Tv }
 
 /** What only the platform itself can do. */
 interface Platform {
+    fun orderKeys(keys: List<String>): IntArray? = null
     fun localFlac(path: String): String? = File(path).takeIf { it.isAbsolute && it.isFile }?.inputStream()?.use { flacDetails(it) }
+    /** One of the user's own files, for reading. */
+    fun openOwn(id: String): java.io.InputStream? = File(id).takeIf { it.isAbsolute && it.isFile }?.inputStream()
     val form: Form
     val version: String
     val dir: File
@@ -31,22 +36,30 @@ interface Platform {
     val hasVoice: Boolean get() = false
     /** Whether this device can blur what lies behind a pane. */
     val blurs: Boolean get() = true
+    /** The bent light at the rim of smoked glass, where the graphics chip can run a program of ours; null where it can't. */
+    fun lens(): app.bbmplay.ui.GlassLens? = null
     /** A device with little memory, such as a television with one gigabyte. */ val weak: Boolean get() = false
     /** A picture that will not change any more: the graphics chip may keep it, instead of being handed a new copy for every frame. */
     fun settled(b: androidx.compose.ui.graphics.ImageBitmap) = b
     fun font(weight: FontWeight): Font
-    fun interFont(): Font = font(FontWeight.Normal)
+    /** One weight of a font that travels with the app. */
+    fun face(family: AppFont, weight: FontWeight): Font = font(weight)
     fun engine(cache: SongCache, key: (Track) -> String): Engine
     fun metered(): Boolean = false
     fun open(url: String)
     fun share(title: String, text: String)
     fun copy(text: String)
     fun pickText(done: (String) -> Unit)
+    /** Any file, an archive too, opened only when it is read. */
+    fun pickFile(done: (Picked) -> Unit) = pickText { t -> done(Picked("Imported songs.txt") { t.byteInputStream() }) }
     fun saveText(name: String, text: String, done: (Boolean) -> Unit)
     fun pickFolder(done: (String) -> Unit) {}
     fun listen(done: (String) -> Unit) {}
     /** The music files on this device. */
     suspend fun ownMusic(folders: List<String>): List<Track>
+    suspend fun scanMusic(folders: List<String>, includeDefault: Boolean): List<Track> = ownMusic(folders)
+    suspend fun ownMusic(settings: Settings): List<Track> =
+        scanMusic(settings.musicFolders, !settings.chosenFoldersOnly || settings.musicFolders.isEmpty())
     /** Puts a finished song where the user keeps music, with its names and picture inside; returns the place. */
     suspend fun store(song: File, t: Track, codec: String, place: String = ""): String
     fun remove(file: String)
@@ -68,6 +81,12 @@ interface Platform {
     /** The name of the file for this device in a release, or null when it updates another way. */
     fun updateFile(names: List<String>): String? = null
     fun tick() {}
+    /** Keeps the screen from going dark while [on]. */
+    fun awake(on: Boolean) {}
+    /** Gives a picture away: to other apps on a phone, into a file on a computer. */
+    fun sharePicture(name: String, picture: androidx.compose.ui.graphics.ImageBitmap, done: (Boolean) -> Unit) = done(false)
+    /** Puts a picture where it can be pasted; false where that isn't possible. */
+    fun copyPicture(picture: androidx.compose.ui.graphics.ImageBitmap): Boolean = false
     /** The app's mark, as a picture. */
     fun badge(): androidx.compose.ui.graphics.ImageBitmap
     /** A player of its own over the lock screen: whether there is one, whether the system lets it open, and the way to that permission. */
@@ -86,9 +105,10 @@ interface Platform {
 /** The app's parts, once per process. */
 class Bbm(val platform: Platform) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CoroutineExceptionHandler { _, e -> e.printStackTrace() })
-    init { Net.cacheDir = platform.cache }
+    init { Net.cacheDir = platform.cache; Net.configureProxy(platform.secret("proxy")?.let(ProxyAddress::read)) }
     /** Only what lies behind is painted more simply: from the start on a weak device, later on when pictures are seen to come too late. */ var light by mutableStateOf(platform.weak)
     val library = Library(platform.dir, scope)
+    val faces = app.bbmplay.data.Faces(java.io.File(platform.cache, "faces.json"))
     private var serverFor: Triple<String, String, String>? = null; private var serverNow: Server? = null
     fun server(): Server? {
         val s = library.data.value.settings; val p = platform.secret("server") ?: return null; if (s.serverHost.isBlank()) return null
@@ -96,17 +116,27 @@ class Bbm(val platform: Platform) {
         return serverNow
     }
     val songs = SongCache(File(platform.cache, "songs"), scope) { library.data.value.settings.cacheMb.toLong() shl 20 }
-    val streams = Streams(library, songs, platform::metered, platform::second, ::server)
+    val streams = Streams(library, songs, platform::metered, platform::second, ::server).also { songs.renew = it::renewed }
     val engine = platform.engine(songs, streams::key)
     val player = Player(engine, scope, library, streams::of)
     val downloads = Downloads(this)
+    val importer = Importer(scope, File(platform.dir, "import.json"), library, YtMusic::candidates, YtMusic::track, ::wholeList, ::ownFlac)
+    private suspend fun wholeList(card: Card, found: (Int) -> Unit): app.bbmplay.data.Collection {
+        val c = YtMusic.collection(card); val all = c.tracks.toMutableList(); val seen = HashSet<String>(); var n = c.next
+        while (all.size < PlaylistFiles.LIMIT) { val token = n ?: break; if (!seen.add(token)) break; found(all.size); val (more, next) = YtMusic.collectionMore(token); all += more; n = next; if (more.isEmpty()) break }
+        return c.copy(tracks = all, next = n)
+    }
+    private suspend fun ownFlac(): (Import.Wanted) -> Track? {
+        val local = withContext(Dispatchers.IO) { platform.ownMusic(library.data.value.settings).filter { it.flac || it.id.endsWith(".flac", true) }.groupBy { Import.matchKey(it.title, it.artist) } }
+        return { w -> local[Import.matchKey(w.title, w.artist)]?.firstNotNullOfOrNull { t -> if (w.seconds > 0 && t.seconds > 0 && kotlin.math.abs(w.seconds - t.seconds) > 4) null else platform.localFlac(t.id)?.let { t.copy(quality = it) } } }
+    }
     /** The window has come in once; and it is on its way out. */
     /** Where the cover of the player stands on the screen: the floating window grows out of it. */
     var coverAt by mutableStateOf<IntArray?>(null)
     var opened = false; var leaving by mutableStateOf(false)
     val updates = Updates(this)
     /** How often the little face has thrown a kiss, and from where. */
-    var kissHeld = false; var kisses by mutableIntStateOf(0); var kissFrom: androidx.compose.ui.geometry.Offset? = null
+    var kisses by mutableIntStateOf(0); var kissFrom: androidx.compose.ui.geometry.Offset? = null
     /** Likes a song or takes the like back; a new like earns a kiss. */
     fun like(t: Track, from: androidx.compose.ui.geometry.Offset? = null) { val new = library.data.value.liked.none { it.id == t.id }; library.like(t); if (new && library.data.value.settings.kiss) { kissFrom = from; kisses++ } }
     val nav = Nav()
@@ -120,19 +150,166 @@ class Bbm(val platform: Platform) {
     /** On a car's screen right now. */
     var car by mutableStateOf(false)
     var own by mutableStateOf<List<Track>?>(null)
-    fun readOwn() { scope.launch { own = runCatching { platform.ownMusic(library.data.value.settings.musicFolders) }.getOrElse { emptyList() }.map(::detailed) } }
-    private fun detailed(t: Track) = library.data.value.details[t.id]?.let { d -> t.copy(artists = t.artists.ifEmpty { d.artists }, album = t.album ?: d.album, art = d.art ?: t.art) } ?: t
+    var scanning by mutableStateOf(false)
+        private set
+    var lookupProgress by mutableStateOf<String?>(null)
+        private set
+    private var lookup: Job? = null
+
+    private var rescan = false
+    fun readOwn(sourcesChanged: Boolean = false) {
+        if (scanning) { if (sourcesChanged) rescan = true; return }
+        scanning = true
+        lookup?.cancel()
+        scope.launch {
+            try {
+                val raw = platform.ownMusic(library.data.value.settings)
+                own = withContext(Dispatchers.IO) { raw.map { t ->
+                    val local = t.copy(album = t.album?.takeUnless { it.name == "<unknown>" })
+                    val cached = cachedDetail(local)
+                    if (cached == null) local else mergeDetail(local, cached, cached.art != null && platform.hasArt(local))
+                } }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { if (own == null) own = emptyList(); say("Could not read your music. Check folder access.") }
+            finally { scanning = false; if (rescan && isActive) { rescan = false; readOwn() } }
+        }
+    }
+
+    private fun cachedDetail(t: Track) = library.data.value.details[t.id]?.takeIf {
+        it.title == t.title && it.seconds == t.seconds && (it.art != null || it.artists.isNotEmpty() || it.album != null)
+    }
+    private fun mergeDetail(t: Track, d: Track, keepArt: Boolean = false) =
+        t.copy(artists = t.artists.ifEmpty { d.artists }, album = t.album ?: d.album,
+            art = if (keepArt) t.art else d.art ?: t.art, year = t.year ?: d.year)
+
+    private val visibleLock = Mutex()
+    private val detailsLock = Mutex()
+    private val albumArt = LinkedHashMap<Pair<String,String>, String>()
+
+    suspend fun visibleCover(t: Track) {
+        if (t.source != Source.File || t.art?.startsWith("https://") == true) return
+        visibleLock.withLock {
+            if (scanning || lookup?.isActive == true || !library.data.value.settings.findCovers) return
+            try {
+                if (withContext(Dispatchers.IO) { platform.hasArt(t) }) return
+                delay(450)
+                lookupTrack(t)?.let { applyDetails(listOf(it)) }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { delay(2500) }
+        }
+    }
+
+    private suspend fun albumCover(t: Track): String? {
+        val album = t.album?.name?.trim()?.takeIf { it.length > 1 && it != "<unknown>" } ?: return null
+        val artist = t.artists.firstOrNull()?.name?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val key = album.lowercase() to artist.lowercase()
+        synchronized(albumArt) { albumArt[key]?.let { return it } }
+        val results = YtMusic.search("$album $artist", SearchKind.Albums)
+        val cover = (listOfNotNull(results.top) + results.entries).filterIsInstance<Tile>()
+            .map { it.card }.firstOrNull { card ->
+                card.kind == Kind.Album && card.title.trim().equals(album, true) &&
+                    card.subtitle.split('•', '·', ',').any { it.trim().equals(artist, true) } &&
+                    card.art?.startsWith("https://") == true
+            }?.art ?: return null
+        synchronized(albumArt) {
+            if (albumArt.size >= 256) albumArt.remove(albumArt.keys.first())
+            albumArt[key] = cover
+        }
+        return cover
+    }
+
+    private suspend fun lookupTrack(t: Track, bulk: Boolean = false): Track? = withContext(Dispatchers.IO) {
+        if (!library.data.value.settings.findCovers || t.source != Source.File || t.title.isBlank()) return@withContext null
+        val art = platform.hasArt(t)
+        if (art && t.artists.isNotEmpty() && (!bulk || t.album != null)) return@withContext null
+        val cached = cachedDetail(t)
+        if (cached != null && (art || cached.art != null)) {
+            if (!bulk && mergeDetail(t, cached, art) != t) return@withContext cached.copy(art = cached.art.takeUnless { art })
+            return@withContext null
+        }
+        if (bulk) delay(500)
+        if (!library.data.value.settings.findCovers) return@withContext null
+        val cover = if (!art) withTimeoutOrNull(6000) { albumCover(t) } else null
+        if (cover != null) return@withContext t.copy(art = cover)
+        val match = withTimeoutOrNull(12000) { YtMusic.sure(t) } ?: return@withContext null
+        val detail = Track(t.id, t.title, match.artists, match.album, match.art.takeUnless { art },
+            t.seconds, source = Source.File, year = match.year)
+        detail.takeIf { mergeDetail(t, it) != t }
+    }
+
+    private suspend fun applyDetails(found: List<Track>): Unit = detailsLock.withLock {
+        if (found.isEmpty() || !library.data.value.settings.findCovers) return@withLock
+        val byId = found.associateBy { it.id }
+        val before = own
+        val updated = withContext(Dispatchers.Default) {
+            library.rememberDetails(found)
+            before?.map { t -> byId[t.id]?.let { mergeDetail(t, it) } ?: t }
+        }
+        if (own === before) own = updated
+        player.queue.value.current?.let { t -> byId[t.id]?.let { player.better(mergeDetail(t, it)) } }
+        Unit
+    }
+
+    fun toggleLookup() {
+        if (lookup?.isActive == true) { lookup?.cancel(); return }
+        val tracks = own ?: return
+        if (scanning || !library.data.value.settings.findCovers) return
+        lookup = scope.launch {
+            var total = 0
+            var errors = 0
+            try {
+                for ((batch, chunk) in tracks.chunked(12).withIndex()) {
+                    val found = mutableListOf<Track>()
+                    for ((i, t) in chunk.withIndex()) {
+                        ensureActive()
+                        if (!library.data.value.settings.findCovers) return@launch
+                        lookupProgress = (batch * 12 + i + 1).toString() + " / " + tracks.size
+                        try {
+                            lookupTrack(t, bulk = true)?.let { found.add(it) }
+                        } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { errors++; delay(1500) }
+                    }
+                    applyDetails(found)
+                    total += found.size
+                    if (errors >= 5) break
+                }
+                say("Updated " + songCount(total) + if (errors > 0) " · Some lookups failed" else "")
+            } finally { lookupProgress = null }
+        }
+    }
     val verse = Verse(this)
+    val extras = Extras(this)
 
     init {
         library.data.value.settings.let { YtMusic.region = it.region ?: platform.country; YtMusic.language = it.language ?: platform.language }
         scope.launch { delay(3000); downloads.resume() }
-        scope.launch { delay(650); while (true) { if (library.data.value.settings.updates) updates.look(quiet = true); delay(6 * 3_600_000L) } }
+        // The song that was playing last is looked up before anybody presses play; the first search of a session takes longest.
+        scope.launch { delay(1500); val t = player.queue.value.current; if (t?.source == Source.YouTube && !player.state.value.playing) try { streams.of(t) } catch (e: CancellationException) { throw e } catch (_: Exception) { /* Play asks again and says why. */ } }
+        scope.launch { library.unsaved.collect { if (it) say("Your library couldn't be saved. Check the free space on this device") } }
+        // Words are fetched while the song begins, and those of the next one before it does: opening them never waits for the network.
+        scope.launch { player.queue.map { q -> q.current to q.upNext.firstOrNull() }.distinctUntilChangedBy { (a, b) -> a?.id to b?.id }.collectLatest { (now, next) ->
+            if (now == null) return@collectLatest
+            player.state.first { it.playing && !it.waiting }
+            for ((t, pause) in listOf(now to 300L, next to 8000L)) { delay(pause); if (t != null && !t.live && t.source in listOf(Source.YouTube, Source.Server)) try { words(t) } catch (e: CancellationException) { throw e } catch (_: Exception) { /* The page of the words asks again. */ } }
+        } }
+        scope.launch {
+            yield() // Let startup restore the current download before checking for a new one.
+            while (true) {
+                if (library.data.value.settings.updates && updates.progress == null) updates.look(quiet = true)
+                delay(6 * 3_600_000L)
+            }
+        }
     }
-    init { scope.launch { player.queue.map { it.current }.distinctUntilChangedBy { it?.id }.collectLatest { t -> if (t == null || t.source != Source.File || !library.data.value.settings.findCovers || t.id in library.data.value.details) return@collectLatest; delay(1500)
-        val art = withContext(Dispatchers.IO) { platform.hasArt(t) }; if (art && t.artists.isNotEmpty()) return@collectLatest
-        val f = try { YtMusic.sure(t) } catch (e: CancellationException) { throw e } catch (_: Exception) { return@collectLatest }
-        val d = Track(t.id, t.title, f?.artists.orEmpty(), f?.album, f?.art.takeIf { !art }, t.seconds, source = Source.File); library.detail(d); if (f != null) { player.better(detailed(t)); own = own?.map { if (it.id == t.id) detailed(it) else it } } } } }
+    init { scope.launch {
+        player.queue.map { it.current }.distinctUntilChangedBy { it?.id }.collectLatest { t ->
+            if (t?.source != Source.File) return@collectLatest
+            delay(1500)
+            if (lookup?.isActive == true) return@collectLatest
+            try { lookupTrack(t)?.let { applyDetails(listOf(it)) } }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Offline. Retry on a later play. */ }
+        }
+    } }
     fun link(text: String): Boolean {
         val t = text.trim()
         Import.youtubeList(t)?.let { nav.go(Page.Opened(Card(Kind.Playlist, "VL${it.removePrefix("VL")}", "Playlist"))); return true }
@@ -152,6 +329,7 @@ suspend fun Bbm.words(t: Track): Lyrics? {
             catch (e: CancellationException) { throw e } catch (_: Exception) { null }
         if (local != null) return local
     }
+    if (t.source == Source.File && t.flac) withContext(Dispatchers.IO) { LyricsFinder.beside(t) ?: runCatching { platform.openOwn(t.id)?.use { FlacFile.read(it) }?.lyrics?.let(LyricsFinder::inside) }.getOrNull() }?.let { return it }
     if (t.seconds in 1..3600 || t.live) return LyricsFinder.find(t)
     // Media3 getters are confined to the application looper, even on a cache miss.
     repeat(6) {
@@ -176,7 +354,8 @@ fun Bbm.continueListening() {
 /** The line being sung, for places outside the app: lock screen, notification, taskbar. Null when the song has no timed words. */
 class Verse(app: Bbm) { private val _line = MutableStateFlow<String?>(null); val line: StateFlow<String?> = _line
     init { if (app.platform.form != Form.Tv) app.scope.launch { combine(app.player.queue.map { it.current }.distinctUntilChangedBy { it?.id }, app.library.data.map { it.settings.lockLyrics }.distinctUntilChanged()) { t, on -> t.takeIf { on } }.collectLatest { t -> _line.value = null; if (t == null || t.live) return@collectLatest
-        app.player.state.first { it.playing }; val l = try { app.words(t) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }?.takeIf { it.synced } ?: return@collectLatest
+        app.player.state.first { it.playing }; suspend fun timed() = try { app.words(t) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }?.takeIf { it.synced }
+        val l = timed() ?: run { LyricsFinder.better.first { it == t.id }; timed() } ?: return@collectLatest
         val foreign = Latin.reads(l)
         while (true) { val at = app.player.positionMs + app.library.data.value.settings.lyricsOffset + 200; _line.value = l.lines.lastOrNull { it.start <= at }?.text.orEmpty().let { if (!foreign || app.library.data.value.settings.letters == Letters.Own) it else Latin.of(it) }; delay(if (app.player.state.value.playing) 250 else 900) } } } } }
 
@@ -191,6 +370,8 @@ sealed interface Page {
     data object Licences : Page
     data object About : Page
     data class ImportPage(val link: String = "") : Page
+    /** One song of an import, to be found by hand. */
+    data class ImportSong(val want: Import.Wanted) : Page
 }
 val Tabs = listOf(Page.Home, Page.Explore, Page.Mine)
 
@@ -199,6 +380,8 @@ class Nav {
     class Entry(val page: Page, val found: Boolean = false) { val key = "${page::class.simpleName}-${System.nanoTime()}" }
     private val stacks = Tabs.associateWith { mutableStateListOf(Entry(it)) }
     var tab by mutableStateOf<Page>(Page.Home); private set
+    /** In a window: where Up and Down begin on a page as long as nothing on it has the keys. */
+    var begin: (() -> Boolean)? = null
     /** What the keys of a keyboard do everywhere in the app. */
     var keys: ((androidx.compose.ui.input.key.KeyEvent) -> Boolean)? = null
     var forward by mutableStateOf(true); private set
@@ -296,7 +479,9 @@ class Downloads(private val app: Bbm) {
     /** All of it together, the finished ones of this round included. */
     private var round = 0; val share: Float get() { val n = round + jobs.size; return if (n == 0) 1f else (round + jobs.sumOf { it.progress.toDouble() }.toFloat()) / n }
     fun has(id: String) = app.library.data.value.downloads.containsKey(id)
-    fun add(l: List<Track>) {
+    fun add(all: List<Track>) {
+        val l = all.filter { it.rights?.save != false }
+        if (l.isEmpty() && all.isNotEmpty()) { app.say("This may be played here, but not downloaded"); return }
         val new = l.filter { !it.live && it.source != Source.File && !has(it.id) && jobs.none { j -> j.track.id == it.id && j.failed == null } }.distinctBy { it.id }
         if (new.isEmpty()) { app.say("Already on this device"); return }
         if (jobs.isEmpty()) round = 0
@@ -362,19 +547,39 @@ class Downloads(private val app: Bbm) {
 class Updates(private val app: Bbm) {
     data class Release(val version: String, val notes: String, val file: String, val url: String, val size: Long, val sha: String)
     var found by mutableStateOf<Release?>(null); var progress by mutableStateOf<Float?>(null); var shown by mutableStateOf(false); /** The floating card is up. */ var card by mutableStateOf(false); var installing by mutableStateOf(false); var note by mutableStateOf<String?>(null)
+    private var revision = 0L
     suspend fun look(quiet: Boolean) {
         // The file that is being installed must not be put away by a look in between.
         if (installing) return
         if (job?.isActive == true) { if (!quiet) shown = true; return }
+        val ticket = ++revision
+        val previous = found
+        fun stale() = ticket != revision || installing || job?.isActive == true ||
+            found != previous || (quiet && !app.library.data.value.settings.updates)
         try {
             val r = Net.json("https://api.github.com/repos/$REPO/releases/latest", mapOf("Accept" to "application/vnd.github+json"), tries = 2)
+            if (stale()) return
             val v = r["tag_name"].str.orEmpty().trimStart('v'); val names = r["assets"].list.associateBy { it["name"].str.orEmpty() }
             val f = app.platform.updateFile(names.keys.toList())?.let { names[it] }
             if (newer(v, app.platform.version) && f != null && f["digest"].str?.startsWith("sha256:") == true) { val n = Release(v, r["body"].str.orEmpty(), f["name"].str!!, f["browser_download_url"].str!!, f["size"].long ?: 0, f["digest"].str!!.removePrefix("sha256:"))
-                if (found?.sha != n.sha) { if (job?.isActive == true) stop(); ready = null; got = 0; found = n }; if (ready?.exists() != true) ready = withContext(Dispatchers.IO) { File(dir, n.file).takeIf { it.length() == n.size && sum(it) == n.sha } }; note = null
+                val cached = withContext(Dispatchers.IO) {
+                    File(dir, n.file).takeIf { it.isFile && it.length() == n.size && sum(it) == n.sha }
+                }
+                if (stale()) return
+                if (previous?.sha != n.sha) got = 0
+                found = n
+                ready = cached
+                note = null
                 if (!quiet) shown = true else { offer(); if (ready == null && app.library.data.value.settings.updateLoad && !app.platform.metered()) fetch(byHand = false) } }
-            else if (!installing) { note = "You have the newest version"; found = null; ready = null; withContext(Dispatchers.IO) { dir.deleteRecursively() } }
-        } catch (e: CancellationException) { throw e } catch (e: Exception) { if (!quiet) note = if ((e as? HttpError)?.code == 404) "You have the newest version" else "Couldn't look for updates: ${e.message}" }
+            else if (newer(v, app.platform.version)) {
+                if (!quiet) note = "The package for this device is not ready yet"
+            } else if (v.isNotBlank() && (previous == null || !newer(previous.version, v))) {
+                note = "You have the newest version"
+                found = null
+                ready = null
+                card = false
+            }
+        } catch (e: CancellationException) { throw e } catch (e: Exception) { if (!quiet && !stale()) note = if ((e as? HttpError)?.code == 404) "You have the newest version" else "Couldn't look for updates: ${e.message}" }
     }
     private val dir get() = File(app.platform.cache, "update"); private var offered = ""; private var hand = false
     private fun sum(f: File): String { val md = java.security.MessageDigest.getInstance("SHA-256"); f.inputStream().use { i -> val b = ByteArray(1 shl 16); while (true) { val k = i.read(b); if (k < 0) break; md.update(b, 0, k) } }; return md.digest().joinToString("") { "%02x".format(it) } }
@@ -388,11 +593,11 @@ class Updates(private val app: Bbm) {
     var got by mutableStateOf(0L); var speed by mutableStateOf(0L); var ready by mutableStateOf<File?>(null); private var job: Job? = null
     val left: Int? get() = found?.let { if (speed > 0) ((it.size - got).coerceAtLeast(0) / speed).toInt() else null }
     /** Holds the download; what is here stays, and the next start goes on from there. */
-    fun stop() { job?.cancel(); job = null; progress = null; speed = 0; note = null; if (app.downloads.jobs.isEmpty()) app.platform.loading(null) }
+    fun stop() { revision++; job?.cancel(); job = null; progress = null; speed = 0; note = null; if (app.downloads.jobs.isEmpty()) app.platform.loading(null) }
     fun install() { val f = ready ?: return; if (!f.exists()) { ready = null; fetch(); return }; installing = true; note = null; app.platform.install(f); app.scope.launch { delay(60_000); installing = false } }
     /** Runs on when the window is closed, and after a break in the network. What the user started by hand is installed at once; what came by itself waits to be asked. */
     fun fetch(byHand: Boolean = true) { if (byHand) hand = true
-        val r = found ?: return; if (job?.isActive == true || installing || ready != null) return; hand = byHand; progress = (got.toFloat() / r.size.coerceAtLeast(1)).coerceIn(0f, 1f); note = null
+        val r = found ?: return; if (job?.isActive == true || installing || ready != null) return; revision++; hand = byHand; progress = (got.toFloat() / r.size.coerceAtLeast(1)).coerceIn(0f, 1f); note = null
         if ((hand || app.platform.form != Form.Desk) && app.downloads.jobs.isEmpty()) app.platform.loading(Loading(1, "1-wave ${r.version}", progress ?: 0f, 0L, false, update = true))
         job = app.scope.launch {
             try {

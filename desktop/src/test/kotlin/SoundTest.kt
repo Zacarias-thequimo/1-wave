@@ -8,6 +8,76 @@ import org.junit.Test
 import kotlin.math.*
 
 class SoundTest {
+    @Test fun seekGestureRespectsTrackBoundaries() {
+        assertEquals(0L, app.bbmplay.ui.jumpTarget(2500L, 60000L, false))
+        assertEquals(60000L, app.bbmplay.ui.jumpTarget(55000L, 60000L, true))
+        assertEquals(40000L, app.bbmplay.ui.jumpTarget(30000L, 60000L, true))
+        assertEquals(20000L, app.bbmplay.ui.jumpTarget(30000L, 60000L, false))
+        assertNull(app.bbmplay.ui.jumpTarget(1000L, 0L, false))
+    }
+    @Test fun localGroupingAndPlaylistNames() {
+        val a = Track("a", "Echo", listOf(Ref("One"), Ref("Two")), Ref("Day"), quality = "FLAC 24-bit")
+        val b = Track("b", "Bird", listOf(Ref("Two")), Ref("Night"), quality = "MP3")
+        val names = playlistTitles(listOf(Playlist("1", "Search", listOf(a)), Playlist("2", "Search", listOf(a))))
+        assertEquals(2, names.values.toSet().size)
+        assertFalse("Search" in names.values)
+        val exact = Playlist("1", "Search", listOf(a,b))
+        val reversed = Playlist("3", "Search", listOf(b,a))
+        val saved = listOf(exact, exact.copy(id = "2"), reversed)
+        assertEquals(listOf(exact, reversed), distinctQueues(saved))
+        assertEquals(3, saved.size)
+        val platform = Shots.Fake(Form.Desk, kotlin.io.path.createTempDirectory().toFile())
+        val songs = listOf(a,b)
+        val picks = app.bbmplay.ui.SongPicks()
+        picks.toggle(b)
+        picks.toggle(a)
+        assertEquals(songs, picks.ordered(songs))
+        picks.toggle(a)
+        assertEquals(listOf(b), picks.ordered(songs))
+        picks.clear()
+        assertTrue(picks.chosen.isEmpty())
+        assertEquals(listOf(b,a), app.bbmplay.ui.deviceView(platform,songs,2,"Two","",0,1).songs)
+        assertEquals(listOf(a), app.bbmplay.ui.deviceView(platform,songs,1,"Day","echo",2,0).songs)
+        assertEquals(emptyList<Track>(), app.bbmplay.ui.deviceView(platform,songs,1,"Night","",2,0).songs)
+    }
+
+    @Test fun savedCopiesAreCombinedWithoutLosingASong() {
+        fun s(i: Int) = Track("s$i", "Song $i")
+        val first = Track("s0", "Beliya")
+        val long = Playlist("1", "Search", listOf(first) + (1..55).map(::s)); val short = Playlist("2", "Beliya mix", listOf(first) + (30..80).map(::s), imported = true)
+        val exact = long.copy(id = "3"); val other = Playlist("4", "Beliya mix", listOf(s(900), s(901))); val empty = Playlist("5", "New"); val empty2 = Playlist("6", "New")
+        val all = listOf(short, long, other, exact, empty, empty2)
+        val (lists, put) = combineCopies(all)
+        assertEquals(listOf("1", "4", "5", "6"), lists.map { it.id }); assertEquals("Beliya mix", lists[0].name); assertTrue(lists[0].imported)
+        assertEquals((long.tracks + short.tracks).map { it.id }.toSet(), lists[0].tracks.map { it.id }.toSet()); assertEquals(81, lists[0].tracks.size)
+        assertEquals(long.tracks, lists[0].tracks.take(56))
+        // Undone, everything is as it was, and what was added meanwhile stays.
+        val later = lists.map { if (it.id == "1") it.copy(tracks = it.tracks + s(500)) else it }
+        val back = separate(later, put); assertEquals(all.map { it.id }.toSet(), back.map { it.id }.toSet()); assertEquals(short, back.first { it.id == "2" }); assertEquals(long.tracks + s(500), back.first { it.id == "1" }.tracks)
+        assertEquals(listOf(long, exact), combineCopies(listOf(long, exact)) { it.id == "9" }.first)
+    }
+    @Test fun libraryCombinesOnceAndLikesComeBack() {
+        val dir = kotlin.io.path.createTempDirectory().toFile(); val a = Track("a", "A"); val b = Track("b", "B"); val c = Track("c", "C")
+        java.io.File(dir, "library.json").writeText("""{"playlists":[{"id":"1","name":"Mix","tracks":[{"id":"a","title":"A"},{"id":"b","title":"B"}]},{"id":"2","name":"Mix","tracks":[{"id":"a","title":"A"},{"id":"c","title":"C"}]}]}""")
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO); val l = Library(dir, scope)
+        assertEquals(listOf(listOf(a, b, c)), l.data.value.playlists.map { it.tracks }); l.separateCombined(); l.save()
+        assertEquals(2, Library(dir, scope).data.value.playlists.size)
+        l.like(b); l.like(a); val before = l.data.value.liked; l.unlike(setOf("a", "b")); assertTrue(l.data.value.liked.isEmpty()); l.like(c); l.relike(before); assertEquals(listOf(c, a, b), l.data.value.liked)
+        l.delete(setOf("1", "2")); assertTrue(l.data.value.playlists.isEmpty())
+    }
+    @Test fun songsMoveToAnyPlace() {
+        val l = app.bbmplay.ui.moved(1000, listOf(399, 9), 1); assertEquals(listOf(0, 399, 9, 1), l.take(4)); assertEquals(1000, l.toSet().size)
+        assertEquals(listOf(1, 2, 0), app.bbmplay.ui.moved(3, listOf(0), 99)); assertEquals(listOf(2, 0, 1), app.bbmplay.ui.moved(3, listOf(2), 0))
+        val songs = List(1000) { Track("$it", "Song ${it + 1}") }; assertEquals(399, app.bbmplay.ui.findQueued(songs, "400").first()); assertEquals(1000, app.bbmplay.ui.findQueued(songs, " ").size)
+    }
+
+    @Test fun nativeOrderMatchesJvm() {
+        val keys = List(10000) { listOf("", "द", "Z", "a", "🙂", "a")[it % 6] }
+        if (javaClass.getResource("/native/" + System.mapLibraryName("wave_sort")) != null) {
+            assertEquals(keys.indices.sortedBy { keys[it] }, LocalOrder.sort(keys)?.toList())
+        }
+    }
+
     @Test fun equaliserAlwaysHasOneValuePerBand() {
         val original = SoundSettings(sliders = Presets.equaliser.getValue("Rock"))
         assertSame(original, original.studioSafe())
