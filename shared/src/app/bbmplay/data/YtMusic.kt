@@ -12,13 +12,11 @@ import kotlinx.serialization.json.*
 /** YouTube Music's catalogue, read without an account. */
 object YtMusic {
     @Volatile var language = "en"; set(v) { if (v != field) served = null; field = v }
-    // YouTube Music rejects unsupported gl values with HTTP 400 (e.g. MZ, where
-    // the service has not launched). Map unsupported countries to a nearby
-    // supported market up front, so home, charts and the stream extractor all
-    // ask as ZA instead of failing first as MZ on Mozambican networks.
-    private val supported = setOf("IN","US","GB","CA","AU","AE","PK","BD","NP","DE","FR","ES","IT","NL","SE","BR","MX","JP","KR","ID","TR","ZA","NG","EG","SA","SG","PH","PL","PT")
-    private val fallback = mapOf("MZ" to "ZA", "ZW" to "ZA", "ZM" to "ZA", "BW" to "ZA", "NA" to "ZA", "AO" to "PT", "CV" to "PT", "ST" to "PT", "GW" to "PT", "GQ" to "ES", "ET" to "ZA", "TZ" to "ZA", "UG" to "ZA", "RW" to "ZA", "SO" to "ZA", "ER" to "ZA", "DJ" to "ZA", "MG" to "ZA", "MW" to "ZA", "LS" to "ZA", "SZ" to "ZA", "KM" to "ZA", "SC" to "ZA")
-    fun marketOf(code: String): String { val c = code.uppercase(); return if (c in supported) c else fallback[c] ?: "US" }
+    // Fixed US market, by the listener's order (2026-12-30): ZA and MZ
+    // requests get bot-checked/refused on his network, US works. Every
+    // browse, search, chart, extractor and player request asks as US,
+    // whatever the device country or saved setting says. Never ZA/MZ.
+    fun marketOf(code: String): String = "US"
     @Volatile var region = "US"; set(v) { val m = marketOf(v); if (m != field) { visit = null; served = null }; field = m }
     /** Country and language YouTube Music does answer, once it has refused the listener's own. */
     @Volatile private var served: Pair<String, String>? = null
@@ -84,7 +82,7 @@ object YtMusic {
         listOf("US" to "United States", "MX" to "Mexico", "BR" to "Brazil"),
         listOf("GB" to "United Kingdom", "DE" to "Germany", "ES" to "Spain"),
         listOf("IN" to "India", "JP" to "Japan", "AU" to "Australia"),
-        listOf("ZA" to "South Africa", "NG" to "Nigeria", "EG" to "Egypt")
+        listOf("CA" to "Canada", "FR" to "France", "IT" to "Italy")
     )
 
     suspend fun worldPodcasts(params: String? = null): List<Shelf> {
