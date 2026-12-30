@@ -1,4 +1,13 @@
 #!/bin/sh
+# mzfix: fetch upstream font binaries missing from this fork before building
+for f in dmsans jetbrainsmono literata manrope outfit plusjakartasans poppins; do
+  for w in 400 500 600 700 800; do
+    p="shared/res/font/${f}_${w}.ttf"
+    if [ ! -s "$p" ] && command -v curl >/dev/null 2>&1; then
+      curl -fsSL -o "$p" "https://raw.githubusercontent.com/xskysharma/1-wave/main/$p" || true
+    fi
+  done
+done
 
 #
 # Copyright © 2015-2021 the original authors.
