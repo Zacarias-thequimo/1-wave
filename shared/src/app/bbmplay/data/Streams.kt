@@ -77,18 +77,36 @@ class Streams(private val library: Library, private val cache: SongCache, privat
             if (--s.waiting == 0 && s.job.isActive) { left?.job?.cancel(); left = s }
         } }
     }
-    /** The second reader sets out when the first has failed, or has said nothing for a while. */
+    /**
+     * The direct InnerTube clients answer first: on Mozambican networks they return
+     * plain stream URLs that play, while NewPipe/yt-dlp can hand back URLs YouTube
+     * then refuses (bot check / missing proof token), which left the player at 0:00.
+     * Every reader's answer is proved with a one-byte range request before it is
+     * trusted, so a refused URL never reaches the player or a download.
+     */
     private suspend fun look(id: String): List<Stream> {
         var dead: Exception? = null
-        // It holds a thread while it reads and can't be called back: on its own feet nobody has to wait for it.
+        val direct = try { proved(innertube(id)) } catch (e: CancellationException) { throw e } catch (e: Exception) { if (offline(e)) dead = e; emptyList() }
+        if (direct.isNotEmpty()) return direct
+        if (dead != null) throw java.io.IOException(plain(dead))
         val first = scope.async { reader?.invoke(id) ?: newPipe(id) }
         val l = try { race(patience, listOf(
-            suspend { try { first.await().ifEmpty { null } } catch (e: CancellationException) { throw e } catch (e: Exception) { if (offline(e)) dead = e; throw e } },
-            suspend { if (dead != null) null else second?.invoke(id)?.ifEmpty { null } },
-            suspend { if (dead != null) null else innertube(id).ifEmpty { null } })) }
+            suspend { try { proved(first.await()).ifEmpty { null } } catch (e: CancellationException) { throw e } catch (e: Exception) { if (offline(e)) dead = e; throw e } },
+            suspend { if (dead != null) null else second?.invoke(id)?.let { proved(it) }?.ifEmpty { null } })) }
         catch (e: CancellationException) { throw e } catch (e: Exception) { throw if (offline(e)) java.io.IOException(plain(e)) else Unplayable(plain(e)) }
         finally { first.cancel() }
         return l ?: throw Unplayable(plain(null))
+    }
+    /** Keeps a reader's streams only if the best of them actually answers a range request. */
+    private suspend fun proved(l: List<Stream>): List<Stream> {
+        val best = l.filterNot { it.hls }.maxByOrNull { it.kbps } ?: return l
+        val ok = withContext(Dispatchers.IO) { runCatching {
+            val b = okhttp3.Request.Builder().url(best.url).header("User-Agent", Net.BROWSER).header("Range", "bytes=0-0")
+            best.headers.forEach { (k, v) -> b.header(k, v) }
+            Net.client.newBuilder().callTimeout(10, java.util.concurrent.TimeUnit.SECONDS).build()
+                .newCall(b.build()).execute().use { it.code in listOf(200, 206) }
+        }.getOrDefault(false) }
+        return if (ok) l else emptyList()
     }
     /** A link for a song that is being fetched, when its old one has run out half way. It has to lead to the very same file. */
     suspend fun renewed(key: String): Stream? {
@@ -113,12 +131,12 @@ class Streams(private val library: Library, private val cache: SongCache, privat
             Triple("ANDROID", "20.10.38", """"androidSdkVersion":35,"osName":"Android","osVersion":"15","""),
         )
         for ((name, version, extra) in clients) {
-            val body = """{"context":{"client":{"clientName":"$name","clientVersion":"$version","hl":"en","gl":"US",$extra"userAgent":"Mozilla/5.0"}},"videoId":"$id","playbackContext":{"contentPlaybackContext":{"html5Preference":"HTML5_PREF_WANTS"}}}"""
+            val body = """{"context":{"client":{"clientName":"$name","clientVersion":"$version","hl":"en","gl":"${YtMusic.region}",$extra"userAgent":"Mozilla/5.0"}},"videoId":"$id","playbackContext":{"contentPlaybackContext":{"html5Preference":"HTML5_PREF_WANTS"}}}"""
             val req = okhttp3.Request.Builder().url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                 .post(body.toRequestBody("application/json".toMediaType()))
                 .header("User-Agent", "Mozilla/5.0").build()
             val out = runCatching {
-                Net.client.newCall(req).execute().use { r ->
+                Net.client.newBuilder().callTimeout(12, java.util.concurrent.TimeUnit.SECONDS).build().newCall(req).execute().use { r ->
                     if (!r.isSuccessful) return@use emptyList()
                     val d = json.parseToJsonElement(r.body.string())
                     if (d.at("playabilityStatus", "status").str != "OK") return@use emptyList()
@@ -163,4 +181,3 @@ class Streams(private val library: Library, private val cache: SongCache, privat
 fun parseReader(out: String): List<Stream> { val d = runCatching { json.parseToJsonElement(out.lineSequence().last { it.startsWith("{") }) }.getOrNull() ?: return emptyList()
     return d["formats"].list.filter { it["vcodec"].str == "none" && it["acodec"].str !in listOf(null, "none") && it["protocol"].str in listOf("https", "http") }.mapNotNull { f -> Stream(f["url"].str ?: return@mapNotNull null, if (f["acodec"].str!!.contains("opus")) "Opus" else "AAC", f["abr"].str?.toDoubleOrNull()?.toInt() ?: 0, headers = (f["http_headers"] as? kotlinx.serialization.json.JsonObject)?.mapNotNull { (k, v) -> v.str?.let { k to it } }?.toMap().orEmpty()) } }
 
-// mzfix.4 build trigger

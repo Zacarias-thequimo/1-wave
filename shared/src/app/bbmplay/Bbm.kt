@@ -282,6 +282,8 @@ class Bbm(val platform: Platform) {
 
     init {
         library.data.value.settings.let { YtMusic.region = it.region ?: platform.country; YtMusic.language = it.language ?: platform.language }
+        // One-time: downloads the listener asked for run on mobile data too, not only Wi-Fi.
+        if (!library.data.value.settings.downloadAnyNetwork) library.settings { it.copy(downloadWifi = false, downloadAnyNetwork = true) }
         scope.launch { delay(3000); downloads.resume() }
         // The song that was playing last is looked up before anybody presses play; the first search of a session takes longest.
         scope.launch { delay(1500); val t = player.queue.value.current; if (t?.source == Source.YouTube && !player.state.value.playing) try { streams.of(t) } catch (e: CancellationException) { throw e } catch (_: Exception) { /* Play asks again and says why. */ } }
